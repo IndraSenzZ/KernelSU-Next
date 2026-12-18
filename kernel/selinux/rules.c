@@ -130,7 +130,9 @@ void apply_kernelsu_rules()
 
     db = &pol->policydb;
 
+#ifndef CONFIG_KSU_SUSFS
     pol->latest_granting = old_pol->latest_granting + 1;
+#endif
 
     ksu_type(db, KERNEL_SU_DOMAIN, "domain");
     ksu_permissive(db, KERNEL_SU_DOMAIN);
@@ -145,6 +147,12 @@ void apply_kernelsu_rules()
 
     // allow all!
     ksu_allow(db, KERNEL_SU_DOMAIN, ALL, ALL, ALL);
+
+    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "unix_stream_socket", "read");
+    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "unix_stream_socket", "write");
+    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "unix_stream_socket", "connectto");
+    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "unix_stream_socket", "getopt");
+    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "unix_stream_socket", "getattr");
 
     // allow us do any ioctl
     if (db->policyvers >= POLICYDB_VERSION_XPERMS_IOCTL) {
@@ -233,7 +241,12 @@ void apply_kernelsu_rules()
     ksu_destroy_sepolicy(old_pol);
 #endif
 
+#ifndef CONFIG_KSU_SUSFS
     reset_avc_cache(pol->latest_granting);
+#else
+    reset_avc_cache(0);
+    susfs_set_batch_sid();
+#endif
 out_unlock:
     ksu_policy_update_unlock();
 }
@@ -605,7 +618,9 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 
     // Return value ignored: the policy is published either way.
     ksu_policydb_fixup_len(db, "handle_sepolicy");
+#ifndef CONFIG_KSU_SUSFS
     pol->latest_granting = old_pol->latest_granting + 1;
+#endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
     {
@@ -632,7 +647,11 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
     ksu_destroy_sepolicy(old_pol);
 #endif
 
+#ifndef CONFIG_KSU_SUSFS
     reset_avc_cache(pol->latest_granting);
+#else
+    reset_avc_cache(0);
+#endif
     ret = success_cmd_count;
     goto out_unlock;
 
