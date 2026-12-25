@@ -3,6 +3,8 @@ menu "KernelSU"
 config KSU
 	tristate "KernelSU function support"
 	depends on KPROBES && EXT4_FS
+	# su redirection runs from the sys_enter tracepoint
+	select TRACEPOINTS if HAVE_SYSCALL_TRACEPOINTS
 	default y
 	help
 	  Enable kernel-level root privileges on Android System.
