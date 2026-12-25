@@ -11,7 +11,11 @@
 #include <linux/vmalloc.h>
 #include <linux/sizes.h>
 
+#include "legacy_selinux.h"
 #include "sepolicy.h"
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 1, 0)
+#include <linux/flex_array.h>
+#endif
 #include "klog.h" // IWYU pragma: keep
 #include "ss/symtab.h"
 
@@ -94,8 +98,10 @@ static u32 ksu_original_types_generation;
 // symtab_search is introduced on 5.9.0:
 // https://elixir.bootlin.com/linux/v5.9-rc1/source/security/selinux/ss/symtab.h
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+#ifndef symtab_search
 #define symtab_search(s, name) hashtab_search((s)->table, name)
 #define symtab_insert(s, name, datum) hashtab_insert((s)->table, name, datum)
+#endif
 #endif
 
 #define avtab_for_each(avtab, cur) ksu_hash_for_each(avtab.htable, avtab.nslot, cur)
@@ -181,14 +187,22 @@ static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
 
     for (i = 0; i < db->te_avtab.nslot; i++) {
         prev = NULL;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 1, 0)
+        for (n = flex_array_get_ptr(db->te_avtab.htable, i); n; prev = n, n = n->next) {
+#else
         for (n = db->te_avtab.htable[i]; n; prev = n, n = n->next) {
+#endif
             if (n != node)
                 continue;
 
             if (prev)
                 prev->next = n->next;
             else
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 1, 0)
+                flex_array_put_ptr(db->te_avtab.htable, i, n->next, GFP_KERNEL | __GFP_ZERO);
+#else
                 db->te_avtab.htable[i] = n->next;
+#endif
 
             if (db->te_avtab.nel > 0)
                 db->te_avtab.nel--;
@@ -201,7 +215,11 @@ static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
                 // data is u32
                 shrink_size += sizeof(n->datum.u.data);
             n->next = NULL;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 1, 0)
+            flex_array_put_ptr(removed.htable, 0, n, GFP_KERNEL | __GFP_ZERO);
+#else
             removed.htable[0] = n;
+#endif
             removed.nel = 1;
             avtab_destroy(&removed);
             if (db->len >= shrink_size)
@@ -570,8 +588,6 @@ static bool add_filename_trans(struct policydb *db, const char *s,
 {
     struct type_datum *src, *tgt, *def;
     struct class_datum *cls;
-    struct filename_trans_key *new_key = NULL;
-    int rc;
 
     src = symtab_search(&db->p_types, s);
     if (src == NULL) {
@@ -594,6 +610,45 @@ static bool add_filename_trans(struct policydb *db, const char *s,
         return false;
     }
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 7, 0)
+    struct filename_trans key = {
+        .stype = src->value,
+        .ttype = tgt->value,
+        .tclass = cls->value,
+        .name = o,
+    };
+    struct filename_trans *new_key;
+    struct filename_trans_datum *trans = hashtab_search(db->filename_trans, &key);
+
+    if (trans) {
+        trans->otype = def->value;
+        return true;
+    }
+
+    trans = kzalloc(sizeof(*trans), GFP_KERNEL);
+    new_key = kmemdup(&key, sizeof(key), GFP_KERNEL);
+    if (!trans || !new_key)
+        goto free_legacy;
+    new_key->name = kstrdup(o, GFP_KERNEL);
+    if (!new_key->name)
+        goto free_legacy;
+    trans->otype = def->value;
+    /* lookups skip target types that are not flagged here */
+    if (ebitmap_set_bit(&db->filename_trans_ttypes, tgt->value, 1) ||
+        hashtab_insert(db->filename_trans, new_key, trans)) {
+        pr_err("add_filename_trans: insert failed\n");
+        kfree(new_key->name);
+        goto free_legacy;
+    }
+    return true;
+
+free_legacy:
+    kfree(new_key);
+    kfree(trans);
+    return false;
+#else
+    struct filename_trans_key *new_key = NULL;
+    int rc;
     struct filename_trans_key key;
     key.ttype = tgt->value;
     key.tclass = cls->value;
@@ -652,6 +707,7 @@ free_trans:
     kfree(trans);
 out:
     return false;
+#endif
 }
 
 static bool add_genfscon(struct policydb *db, const char *fs_name,
@@ -688,6 +744,93 @@ void *ksu_kvrealloc_compat(const void *p, size_t oldsize, size_t newsize,
     ksu_kvrealloc_compat(p, old_size, new_size, GFP_KERNEL)
 #endif
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 1, 0)
+static struct flex_array *ksu_flex_alloc(int element_size, u32 nr)
+{
+    struct flex_array *fa = flex_array_alloc(element_size, nr, GFP_KERNEL | __GFP_ZERO);
+
+    if (fa && flex_array_prealloc(fa, 0, nr, GFP_KERNEL | __GFP_ZERO)) {
+        flex_array_free(fa);
+        return NULL;
+    }
+    return fa;
+}
+
+static bool add_type(struct policydb *db, const char *type_name, bool attr)
+{
+    struct flex_array *attr_map = NULL, *val_to_struct = NULL, *val_to_name = NULL;
+    struct type_datum *type = symtab_search(&db->p_types, type_name);
+    struct type_datum *datum;
+    struct ebitmap *map;
+    char *key = NULL, *name;
+    u32 value, i;
+
+    if (type) {
+        pr_warn("Type %s already exists\n", type_name);
+        return true;
+    }
+
+    value = db->p_types.nprim + 1;
+    type = kzalloc(sizeof(*type), GFP_KERNEL);
+    key = kstrdup(type_name, GFP_KERNEL);
+    attr_map = ksu_flex_alloc(sizeof(struct ebitmap), value);
+    val_to_struct = ksu_flex_alloc(sizeof(struct type_datum *), value);
+    val_to_name = ksu_flex_alloc(sizeof(char *), value);
+    if (!type || !key || !attr_map || !val_to_struct || !val_to_name) {
+        pr_err("add_type: allocation failed\n");
+        goto fail;
+    }
+    type->primary = 1;
+    type->value = value;
+    type->attribute = attr;
+
+    for (i = 0; i < value - 1; i++) {
+        /* ebitmaps are moved: their nodes now belong to the new array */
+        flex_array_put(attr_map, i, flex_array_get(db->type_attr_map_array, i), GFP_KERNEL);
+        /* flex_array_put_ptr() needs an lvalue */
+        datum = flex_array_get_ptr(db->type_val_to_struct_array, i);
+        name = flex_array_get_ptr(db->sym_val_to_name[SYM_TYPES], i);
+        flex_array_put_ptr(val_to_struct, i, datum, GFP_KERNEL);
+        flex_array_put_ptr(val_to_name, i, name, GFP_KERNEL);
+    }
+
+    if (symtab_insert(&db->p_types, key, type)) {
+        pr_err("add_type: insert symtab failed.\n");
+        goto fail;
+    }
+    db->p_types.nprim = value;
+
+    flex_array_free(db->type_attr_map_array);
+    db->type_attr_map_array = attr_map;
+    map = flex_array_get(attr_map, value - 1);
+    ebitmap_init(map);
+    ebitmap_set_bit(map, value - 1, 1);
+
+    flex_array_free(db->type_val_to_struct_array);
+    db->type_val_to_struct_array = val_to_struct;
+    flex_array_put_ptr(val_to_struct, value - 1, type, GFP_KERNEL);
+
+    flex_array_free(db->sym_val_to_name[SYM_TYPES]);
+    db->sym_val_to_name[SYM_TYPES] = val_to_name;
+    flex_array_put_ptr(val_to_name, value - 1, key, GFP_KERNEL);
+
+    for (i = 0; i < db->p_roles.nprim; ++i)
+        ebitmap_set_bit(&db->role_val_to_struct[i]->types, value - 1, 1);
+
+    return true;
+
+fail:
+    if (attr_map)
+        flex_array_free(attr_map);
+    if (val_to_struct)
+        flex_array_free(val_to_struct);
+    if (val_to_name)
+        flex_array_free(val_to_name);
+    kfree(key);
+    kfree(type);
+    return false;
+}
+#else
 static bool add_type(struct policydb *db, const char *type_name, bool attr)
 {
     struct type_datum *type = symtab_search(&db->p_types, type_name);
@@ -774,6 +917,7 @@ out_free_type:
     kfree(type);
     return false;
 }
+#endif
 
 static bool set_type_state(struct policydb *db, const char *type_name,
                            bool permissive)
@@ -804,7 +948,11 @@ static bool set_type_state(struct policydb *db, const char *type_name,
 static void add_typeattribute_raw(struct policydb *db, struct type_datum *type,
                                   struct type_datum *attr)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 1, 0)
+    struct ebitmap *sattr = flex_array_get(db->type_attr_map_array, type->value - 1);
+#else
     struct ebitmap *sattr = &db->type_attr_map_array[type->value - 1];
+#endif
     ebitmap_set_bit(sattr, attr->value - 1, 1);
 
     struct hashtab_node *node;
@@ -1037,7 +1185,13 @@ struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol)
     fp.data = data;
     fp.len = len;
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+    read_lock(&old_pol->policy_rwlock);
     ret = policydb_write(&old_pol->policydb, &fp);
+    read_unlock(&old_pol->policy_rwlock);
+#else
+    ret = policydb_write(&old_pol->policydb, &fp);
+#endif
     if (ret) {
         pr_err("sepolicy: policydb_write: %d\n", ret);
         goto out_free_data;

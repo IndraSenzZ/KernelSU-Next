@@ -10,8 +10,8 @@
 #include "uapi/selinux.h"
 #include "klog.h" // IWYU pragma: keep
 #include "selinux.h"
+#include "legacy_selinux.h"
 #include "sepolicy.h"
-#include "ss/services.h"
 #include "linux/lsm_audit.h" // IWYU pragma: keep
 #include "xfrm.h"
 
@@ -42,6 +42,46 @@ static void reset_avc_cache(u32 seqno)
     selinux_xfrm_notify_policyload();
 }
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+/* serialises KernelSU's own policy updates */
+static DEFINE_MUTEX(ksu_sepolicy_mutex);
+static struct policydb ksu_swap_policydb;
+
+#define ksu_policy_update_lock() mutex_lock(&ksu_sepolicy_mutex)
+#define ksu_policy_update_unlock() mutex_unlock(&ksu_sepolicy_mutex)
+#define ksu_policy_for_update() (selinux_state.ss)
+
+/*
+ * Publish @pol the way security_load_policy() does on these kernels: swap the
+ * policydb under the write lock. The sidtab stays valid because KernelSU only
+ * appends types. Afterwards pol->policydb holds the old contents.
+ */
+static void ksu_publish_policy(struct selinux_policy *pol)
+{
+    struct selinux_ss *ss = selinux_state.ss;
+
+    write_lock_irq(&ss->policy_rwlock);
+    memcpy(&ksu_swap_policydb, &ss->policydb, sizeof(ss->policydb));
+    memcpy(&ss->policydb, &pol->policydb, sizeof(ss->policydb));
+    memcpy(&pol->policydb, &ksu_swap_policydb, sizeof(ss->policydb));
+    ss->latest_granting = pol->latest_granting;
+    write_unlock_irq(&ss->policy_rwlock);
+}
+#define ksu_published_db(pol) (&selinux_state.ss->policydb)
+#else
+#define ksu_policy_update_lock() mutex_lock(&selinux_state.policy_mutex)
+#define ksu_policy_update_unlock() mutex_unlock(&selinux_state.policy_mutex)
+#define ksu_policy_for_update() \
+    rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex))
+
+static void ksu_publish_policy(struct selinux_policy *pol)
+{
+    rcu_assign_pointer(selinux_state.policy, pol);
+    synchronize_rcu();
+}
+#define ksu_published_db(pol) (&(pol)->policydb)
+#endif
+
 void apply_kernelsu_rules()
 {
     struct selinux_policy *pol, *old_pol;
@@ -51,12 +91,12 @@ void apply_kernelsu_rules()
         pr_info("SELinux permissive or disabled, apply rules!\n");
     }
 
-    mutex_lock(&selinux_state.policy_mutex);
+    ksu_policy_update_lock();
 
-    old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
+    old_pol = ksu_policy_for_update();
     if (!old_pol) {
         pr_warn("SELinux policy is NULL. Skipping SELinux rules application.\n");
-        mutex_unlock(&selinux_state.policy_mutex);
+        ksu_policy_update_unlock();
         return;
     }
 
@@ -91,8 +131,6 @@ void apply_kernelsu_rules()
     db = &pol->policydb;
 
     pol->latest_granting = old_pol->latest_granting + 1;
-    if (!ksu_set_original_types(db, &old_pol->policydb, pol->latest_granting))
-        pr_warn("failed to save original type metadata, use backup lookups\n");
 
     ksu_type(db, KERNEL_SU_DOMAIN, "domain");
     ksu_permissive(db, KERNEL_SU_DOMAIN);
@@ -171,13 +209,33 @@ void apply_kernelsu_rules()
 
     // Return value ignored: the policy is published either way.
     ksu_policydb_fixup_len(db, "apply_kernelsu_rules");
-    rcu_assign_pointer(selinux_state.policy, pol);
-    synchronize_rcu();
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+    {
+        u32 old_granting = old_pol->latest_granting;
+
+        ksu_publish_policy(pol);
+#if !defined(CONFIG_KSU_SUSFS) || !defined(KSU_SUSFS_HAS_TYPE_REGISTRATION)
+        if (!ksu_set_original_types(ksu_published_db(pol), &pol->policydb, old_pol->latest_granting))
+            pr_warn("failed to save original type metadata, use backup lookups\n");
+#else
+        (void)old_granting;
+#endif
+        /* pol now owns the previous policydb */
+        ksu_destroy_sepolicy(pol);
+    }
+    pol = old_pol;
+#else
+#if !defined(CONFIG_KSU_SUSFS) || !defined(KSU_SUSFS_HAS_TYPE_REGISTRATION)
+    if (!ksu_set_original_types(db, &old_pol->policydb, pol->latest_granting))
+        pr_warn("failed to save original type metadata, use backup lookups\n");
+#endif
+    ksu_publish_policy(pol);
     ksu_destroy_sepolicy(old_pol);
+#endif
 
     reset_avc_cache(pol->latest_granting);
 out_unlock:
-    mutex_unlock(&selinux_state.policy_mutex);
+    ksu_policy_update_unlock();
 }
 
 #define KSU_SEPOLICY_MAX_BATCH_SIZE (8U * 1024U * 1024U)
@@ -484,9 +542,9 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
         pr_info("SELinux permissive or disabled when handle policy!\n");
     }
 
-    mutex_lock(&selinux_state.policy_mutex);
+    ksu_policy_update_lock();
 
-    old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
+    old_pol = ksu_policy_for_update();
     if (!old_pol) {
         pr_warn("SELinux policy is NULL. Skipping ksu_handle_sepolicy.\n");
         ret = -EINVAL;
@@ -548,12 +606,31 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
     // Return value ignored: the policy is published either way.
     ksu_policydb_fixup_len(db, "handle_sepolicy");
     pol->latest_granting = old_pol->latest_granting + 1;
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+    {
+        u32 old_granting = old_pol->latest_granting;
+
+        ksu_publish_policy(pol);
+#if !defined(CONFIG_KSU_SUSFS) || !defined(KSU_SUSFS_HAS_TYPE_REGISTRATION)
+        if (!ksu_advance_original_types(ksu_published_db(pol), ksu_published_db(pol), old_granting,
+                                        old_pol->latest_granting))
+            pr_warn("failed to carry original type metadata, use backup lookups\n");
+#else
+        (void)old_granting;
+#endif
+        /* pol now owns the previous policydb */
+        ksu_destroy_sepolicy(pol);
+    }
+    pol = old_pol;
+#else
+#if !defined(CONFIG_KSU_SUSFS) || !defined(KSU_SUSFS_HAS_TYPE_REGISTRATION)
     if (!ksu_advance_original_types(db, &old_pol->policydb, old_pol->latest_granting, pol->latest_granting))
         pr_warn("failed to carry original type metadata, use backup lookups\n");
-
-    rcu_assign_pointer(selinux_state.policy, pol);
-    synchronize_rcu();
+#endif
+    ksu_publish_policy(pol);
     ksu_destroy_sepolicy(old_pol);
+#endif
 
     reset_avc_cache(pol->latest_granting);
     ret = success_cmd_count;
@@ -562,7 +639,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 out_drop_new_policy:
     ksu_destroy_sepolicy(pol);
 out_unlock:
-    mutex_unlock(&selinux_state.policy_mutex);
+    ksu_policy_update_unlock();
 out_free:
     kvfree(payload);
 
